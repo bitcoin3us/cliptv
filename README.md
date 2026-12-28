@@ -8,8 +8,9 @@ tap.
 Four sounds are bundled so it plays out of the box (a 1990s phone ring, a dog,
 a pig and a cat); add your own from a microSD card.
 
-**Get it from the MicroPythonOS app store (BadgeHub project
-`org.zaptv.cliptv`), or scan the QR on [www.ZapTV.org](https://www.zaptv.org#cliptv).**
+**Download it from the [releases page](https://github.com/bitcoin3us/cliptv/releases)
+and copy it to your device over USB: see [Installing](#installing). It is not
+in the MicroPythonOS app store at the moment.**
 
 ## Features
 
@@ -131,8 +132,13 @@ buttons.
 ## Installing
 
 The app lives in `org.zaptv.cliptv/`, a standard MicroPythonOS app folder.
+It comes with this repository, or unzip the `.mpk` from the
+[releases page](https://github.com/bitcoin3us/cliptv/releases) (it is an
+ordinary ZIP file) to get the same folder.
 
-On a device (via `mpremote`):
+On a device, connected over USB, with
+[`mpremote`](https://docs.micropython.org/en/latest/reference/mpremote.html)
+(`pip install mpremote`):
 
 ```bash
 mpremote cp -r org.zaptv.cliptv :/apps/
