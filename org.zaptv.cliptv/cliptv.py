@@ -45,8 +45,11 @@ class ClipTV(Activity):
         # button has shuffle enabled) and the position of the NEXT entry.
         self._playlist_order = None
         self._playlist_pos = 0
-        # Set when a chain hands off to the video player; onResume continues
-        # the chain when it is still the current generation.
+        # A chain step waiting for this screen to come back, as
+        # (generation, from_video): either the chain handed off to the video
+        # player, or a clip finished while Settings or an editor was on top.
+        # onResume continues the chain when it is still the current
+        # generation (and, after a video, only if the video played to its end).
         self._chain_on_resume = None
 
         cliptv_common.ensure_sdcard()
@@ -158,12 +161,22 @@ class ClipTV(Activity):
         self.setContentView(screen)
 
     def onDestroy(self, screen):
-        # Leaving the app: mute the DAC and stop the I2S/MCLK that WAVStream
-        # keeps warm between clips, so the peripheral is free for other apps.
+        # Leaving the app ends playback: an infinite loop would otherwise
+        # keep going with no screen left to stop it from, and the equaliser
+        # timer would keep firing at widgets that are deleted with the screen.
+        try:
+            self._stop_playback()
+        except Exception as e:
+            logger.error("Stopping playback on exit failed: %s", e)
+        # Mute the DAC and stop the I2S/MCLK that WAVStream keeps warm
+        # between clips, so the peripheral is free for other apps. Not while
+        # a clip still holds the output: the stop above only asks its thread
+        # to wind down, and releasing now would deinit the I2S peripheral
+        # under that thread. Its teardown hands the output to the idle timer.
         try:
             from mpos.audio.stream_wav import WAVStream
             release = getattr(WAVStream, "release_warm", None)
-            if release:
+            if release and not getattr(WAVStream, "_warm_busy", False):
                 release()
         except Exception as e:
             logger.error("release_warm failed: %s", e)
@@ -178,13 +191,21 @@ class ClipTV(Activity):
         if hasattr(self, "_vol_bar"):
             self._update_volume_indicator()
         self._render()
-        # A "completely random" loop that handed off to the video player
-        # continues rolling when the video finishes and we come back.
-        if self._chain_on_resume is not None:
-            chain_generation = self._chain_on_resume
+        # A chain (playlist, "completely random" loop) waiting for this
+        # screen continues now: after its video played to the end, or with
+        # the step that came due while another screen was on top.
+        pending = self._chain_on_resume
+        if pending is not None:
             self._chain_on_resume = None
+            chain_generation, from_video = pending
             if chain_generation == self._play_generation and self._loop_config:
-                self._sequence_next()
+                if from_video and not VideoPlayerActivity.ended_naturally:
+                    # The user left the video (back button or a tap). That
+                    # ends the whole sequence: starting the next entry would
+                    # trap them in a chain of videos with no way out.
+                    self._stop_playback()
+                else:
+                    self._sequence_next()
 
     def _render(self):
         screen_count = cliptv_common.get_screen_count(self._prefs)
@@ -227,9 +248,7 @@ class ClipTV(Activity):
 
     def _stop_playback(self):
         self._play_generation += 1
-        self._loop_key = None
-        self._loop_config = None
-        self._playlist_order = None
+        self._end_sequence()
         self._playlist_pos = 0
         self._chain_on_resume = None
         AudioManager.stop()
@@ -277,6 +296,9 @@ class ClipTV(Activity):
 
         clip = cliptv_common.resolve_button_clip(config)
         if not clip:
+            # Nothing started: drop the chain state set above, or the next
+            # tap on a looping button would only "toggle it off".
+            self._stop_playback()
             if config.get("action"):
                 self._show_button_message(key, "No clips\nfound")
             return
@@ -284,6 +306,7 @@ class ClipTV(Activity):
             cliptv_common.ensure_sdcard()
             if not cliptv_common.path_exists(clip):
                 logger.warning("Clip not found: %s", clip)
+                self._stop_playback()
                 self._show_button_message(key, "Clip\nmissing")
                 return
         self._play_clip(clip, key, config)
@@ -300,23 +323,33 @@ class ClipTV(Activity):
             if playlist:
                 # Play this entry once; the sequence continues (audio or
                 # video) when we resume from the video player.
-                self._chain_on_resume = self._play_generation
+                self._chain_on_resume = (self._play_generation, True)
             elif loop and action == cliptv_common.ACTION_RANDOM_VIDEO:
                 # The video player re-rolls new random videos itself.
                 intent.putExtra("loop", True)
                 intent.putExtra("shuffle", True)
+                self._end_sequence()
             elif loop and not action:
                 intent.putExtra("loop", True)
+                self._end_sequence()
             elif loop:
                 # "Completely random" loop: same resume-chain as playlists.
-                self._chain_on_resume = self._play_generation
+                self._chain_on_resume = (self._play_generation, True)
             self.startActivity(intent)
             return
         chained = bool(loop or playlist)
         self._play_audio(clip, key, chained=chained,
                          gapless=bool(loop and not action and not playlist))
 
-    def _play_audio(self, clip, key, chained=False, gapless=False):
+    def _end_sequence(self):
+        """Forget the active sequence. Also used when the video player takes
+        over a loop: it ends with the player, and a button still marked as
+        looping would swallow the next tap as "switch it off"."""
+        self._loop_key = None
+        self._loop_config = None
+        self._playlist_order = None
+
+    def _play_audio(self, clip, key, chained=False, gapless=False, attempt=0):
         generation = self._play_generation
         if chained:
             # Sequence playback: when a pass completes, play the next entry
@@ -326,7 +359,8 @@ class ClipTV(Activity):
             # desktop playback ignores set_repeat, so this completion re-arm
             # is what keeps loops infinite there.
             def on_complete(result=None):
-                self.update_ui_threadsafe_if_foreground(self._loop_next, generation)
+                # Called on the audio thread; LVGL work belongs on the UI one.
+                lv.async_call(lambda _: self._loop_next(generation), None)
         else:
             on_complete = self._playback_finished
         try:
@@ -335,13 +369,29 @@ class ClipTV(Activity):
             if gapless:
                 player.set_repeat(cliptv_common.ENDLESS_REPEAT_COUNT)
         except Exception as e:
+            if attempt < cliptv_common.PLAY_RETRIES:
+                # Usually the previous clip's thread is not gone yet.
+                def retry():
+                    if generation == self._play_generation:
+                        self._play_audio(clip, key, chained, gapless, attempt + 1)
+                cliptv_common.retry_play_later(retry)
+                return
             logger.error("Playback failed for %s: %s", clip, e)
+            self._stop_playback()
+            self._show_button_message(key, "Playback\nfailed")
             return
         self._mark_playing(key)
 
     def _loop_next(self, generation):
         if generation != self._play_generation:
-            return  # stopped or superseded in the meantime
+            return  # stopped, superseded, or the app was closed meanwhile
+        if not self.has_foreground():
+            # Settings or an editor is on top. Starting the next entry now
+            # could open the video player over it, so the step waits for
+            # onResume instead of being dropped (which left the button
+            # looking active with nothing playing).
+            self._chain_on_resume = (generation, False)
+            return
         self._sequence_next()
 
     def _sequence_next(self):
@@ -364,9 +414,7 @@ class ClipTV(Activity):
                         self._playlist_pos = 0
                     else:
                         # End of a one-shot playlist.
-                        self._loop_key = None
-                        self._loop_config = None
-                        self._playlist_order = None
+                        self._end_sequence()
                         self._clear_playing_indicator()
                         return
                 clip = order[self._playlist_pos]
@@ -375,10 +423,14 @@ class ClipTV(Activity):
                     self._play_clip(clip, key, config)
                     return
                 logger.warning("Playlist entry not found: %s", clip)
+            self._stop_playback()
             self._show_button_message(key, "Clips\nmissing")
             return
-        clip = cliptv_common.resolve_button_clip(config)
+        # A re-roll in a random loop: pick from the scan made when the
+        # button was pressed instead of listing the card again.
+        clip = cliptv_common.resolve_button_clip(config, rescan=False)
         if not clip:
+            self._stop_playback()
             self._show_button_message(key, "No clips\nfound")
             return
         self._play_clip(clip, key, config)
@@ -397,8 +449,12 @@ class ClipTV(Activity):
             self._playing_index = button_index
 
     def _eq_tick(self, timer):
-        for bar in self._eq_bars:
-            bar.set_height(lv.pct(random.randint(15, 100)))
+        try:
+            for bar in self._eq_bars:
+                bar.set_height(lv.pct(random.randint(15, 100)))
+        except Exception:
+            # The bars were deleted with their screen: stop animating them.
+            self._clear_playing_indicator()
 
     def _clear_playing_indicator(self):
         if self._eq_timer is not None:
@@ -406,7 +462,10 @@ class ClipTV(Activity):
             self._eq_timer = None
         if self._equalizer is not None and self._playing_index is not None \
                 and self._playing_index < len(self._widgets):
-            self._equalizer.delete()
+            try:
+                self._equalizer.delete()
+            except Exception:
+                pass  # already deleted with its button
         self._equalizer = None
         self._eq_bars = []
         self._playing_index = None

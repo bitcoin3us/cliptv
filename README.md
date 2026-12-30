@@ -30,6 +30,8 @@ in the MicroPythonOS app store at the moment.**
 - Volume control in the header, remembered between sessions.
 - Audio clips: WAV. Video clips: MJPEG (`.mjpeg`) or raw RGB565 (`.rgb565`),
   with an optional companion `.wav` soundtrack of the same basename.
+- Leaving the app stops playback. Backing out of a video also ends the
+  playlist or random loop it was part of.
 - Settings page: assign buttons, buttons per screen, volume, DAC pin
   configuration (2" board), a Help page (buttons, playlists, wiring and
   clip formats) and an About page (versions, credits and licence, laid out
@@ -45,9 +47,9 @@ SDMMC on GPIO 11/10/9 with its chip-select on the board's IO expander).
 
 Playback notes for this board: ClipTV keeps the codec and I2S clocks warm for
 30 s after a clip so rapid back-to-back presses play without a click (the OS
-releases them on idle). MJPEG clips play at their declared rate up to 15 fps at
-160x120 and about 8 fps at 320x240 with the native decoder (storage-bound);
-raw RGB565 clips are scaled to fill the 480x320 screen and top out around 6 fps.
+releases them on idle). MJPEG clips play at close to their declared rate up to
+24 fps at 160x120 and 8 fps at 320x240 with the native decoder; raw RGB565
+clips are scaled to fill the 480x320 screen and top out around 4 to 6 fps.
 
 ### Waveshare ESP32-S3-Touch-LCD-2 with a PCM5102A I2S DAC
 
@@ -81,19 +83,24 @@ Audio (WAV, 16-bit PCM; mono keeps files small):
 ffmpeg -i input.mp3 -ar 22050 -ac 1 -c:a pcm_s16le clips/airhorn.wav
 ```
 
-Video comes in two formats. The filename must carry the dimensions and the
-frame rate either way: `<name>_<W>x<H>_<fps>fps.<ext>`.
+Video comes in two formats. The filename carries the frame rate, and for raw
+RGB565 also the dimensions: `<name>_<W>x<H>_<fps>fps.<ext>`. MJPEG reads its
+size from the stream, so `<name>_<fps>fps.mjpeg` is enough there (a name
+without a frame rate plays at 12 fps).
+
+Files whose name starts with a dot are ignored. macOS writes such companions
+(`._dance.wav`) next to every file it copies to a FAT card.
 
 **MJPEG** (`.mjpeg`) is the recommended format: a plain stream of JPEG frames
 that the firmware decodes from RAM, so files are 10 to 20 times smaller than
 raw video and storage speed stops being the limit. Frames are shown at their
 encoded size, centred on the screen, so encode at the size you want to see.
 ClipTV keeps a clip in real time by skipping frames when it falls behind, so
-encode at a rate the device can sustain. With MicroPythonOS firmware that has
-the native `jpegdec` decoder module (proposed upstream), decoding costs 5 ms at
+encode at a rate the device can sustain. With the native `jpegdec` decoder
+module (in MicroPythonOS since 0.20.0, ESP32 boards), decoding costs 5 ms at
 160x120 and 17 ms at 320x240, and playback is bound by storage reads instead:
-160x120 plays at its declared rate up to 15 fps, 320x240 up to about 8 fps
-(15 or 24 fps clips play at 9 to 10 fps). The `-q:v` value trades quality for
+160x120 plays at close to its declared rate up to 24 fps, 320x240 up to about
+8 fps (a 24 fps clip plays at 9 to 12 fps). The `-q:v` value trades quality for
 size; 5 to 8 is good:
 
 ```bash
@@ -101,10 +108,11 @@ ffmpeg -i input.mp4 -vf "scale=160:120,fps=15" -c:v mjpeg -q:v 7 -f mjpeg clips/
 ffmpeg -i input.mp4 -vf "scale=320:240,fps=8" -c:v mjpeg -q:v 7 -f mjpeg clips/dance_320x240_8fps.mjpeg
 ```
 
-Without that module ClipTV falls back to LVGL's own JPEG decoder, which needs
-firmware built with `LV_USE_FS_MEMFS` (also proposed upstream) and is much
-slower: 8 to 12 fps at 160x120, 2 to 4 fps at 320x240. On firmware with
-neither, the MJPEG video area stays black; raw RGB565 works everywhere.
+Without that module (desktop builds, firmware before 0.20.0) ClipTV falls back
+to LVGL's own JPEG decoder, which needs `LV_USE_FS_MEMFS` (also in
+MicroPythonOS since 0.20.0) and is much slower: 8 to 12 fps at 160x120, 2 to
+4 fps at 320x240. On firmware with neither, the MJPEG video area stays black;
+raw RGB565 works everywhere.
 
 **Raw RGB565** (`.rgb565`) needs no decoder (frames stream straight from
 storage to the screen) and is scaled up to fill the display, but at about
@@ -189,12 +197,16 @@ It needs `rsvg-convert` (`brew install librsvg`) and Pillow.
 
 `tests/test_cliptv_about.py` checks the About screen (content, fit on a
 320x240 screen with the longest board name, the back button's corner, the
-OS light/dark theme) and that the Help page keeps the old text. It is a
-graphical test for the MicroPythonOS desktop build: from a MicroPythonOS
-checkout with the app linked in (see Installing), run
+OS light/dark theme) and the Help page's text. `tests/test_cliptv_playback.py`
+checks the parts that have no screen of their own: filename and JPEG header
+parsing, hidden files, screen removal, MJPEG framing and frame skipping, a
+random loop that mixes video formats, damaged clips, and what leaving the
+app or a video does to playback. Both are graphical tests for the
+MicroPythonOS desktop build: from a MicroPythonOS checkout with the app
+linked in (see Installing), run
 
 ```bash
-./scripts/test_runner.py /path/to/ClipTV/tests/test_cliptv_about.py
+./scripts/test_runner.py /path/to/ClipTV/tests/test_cliptv_about.py /path/to/ClipTV/tests/test_cliptv_playback.py
 ```
 
 ## Licence

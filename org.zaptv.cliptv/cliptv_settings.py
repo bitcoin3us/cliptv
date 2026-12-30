@@ -110,6 +110,25 @@ def resolve_res(fullname, name):
     return None
 
 
+def audio_help_lines():
+    """The Help page's "Audio output" paragraphs for this board."""
+    if cliptv_common.onboard_output():
+        return [
+            "Audio plays through this board's own speaker; no wiring is "
+            "needed. The DAC pin settings are only for boards that use an "
+            "external PCM5102A I2S DAC.",
+        ]
+    return [
+        "Audio plays through a PCM5102A I2S DAC. Default wiring on the "
+        "Waveshare ESP32-S3-Touch-LCD-2 header:",
+        "BCK -> GPIO%d" % cliptv_common.DEFAULT_PIN_BCK,
+        "LRCK (LCK) -> GPIO%d" % cliptv_common.DEFAULT_PIN_LRCK,
+        "DIN -> GPIO%d" % cliptv_common.DEFAULT_PIN_DIN,
+        "VIN -> 3V3, GND -> GND, SCK -> GND",
+        "Pins can be changed in Settings.",
+    ]
+
+
 def pick_start_dir():
     if cliptv_common.path_exists(cliptv_common.CLIPS_DIR):
         return cliptv_common.CLIPS_DIR + "/"
@@ -760,7 +779,11 @@ class HelpActivity(Activity):
         screen.set_style_pad_all(DisplayMetrics.pct_of_width(2), lv.PART.MAIN)
         screen.set_style_border_width(0, lv.PART.MAIN)
 
-        self._add_label(screen, "%s %s" % (cliptv_common.APP_NAME, cliptv_common.APP_VERSION), is_header=True)
+        self._add_label(
+            screen,
+            "%s %s" % (cliptv_common.APP_NAME, app_version(cliptv_common.APP_ID)),
+            is_header=True,
+        )
         self._add_label(
             screen,
             "A soundboard for audio and video clips. Assign clips from the "
@@ -780,16 +803,8 @@ class HelpActivity(Activity):
         )
 
         self._add_label(screen, "Audio output", is_header=True)
-        self._add_label(
-            screen,
-            "Audio plays through a PCM5102A I2S DAC. Default wiring on the "
-            "Waveshare ESP32-S3-Touch-LCD-2 header:",
-        )
-        self._add_label(screen, "BCK -> GPIO%d" % cliptv_common.DEFAULT_PIN_BCK)
-        self._add_label(screen, "LRCK (LCK) -> GPIO%d" % cliptv_common.DEFAULT_PIN_LRCK)
-        self._add_label(screen, "DIN -> GPIO%d" % cliptv_common.DEFAULT_PIN_DIN)
-        self._add_label(screen, "VIN -> 3V3, GND -> GND, SCK -> GND")
-        self._add_label(screen, "Pins can be changed in Settings.")
+        for text in audio_help_lines():
+            self._add_label(screen, text)
 
         self._add_label(screen, "Clips", is_header=True)
         self._add_label(
@@ -798,10 +813,11 @@ class HelpActivity(Activity):
             "ring, a dog, a pig and a cat) so there is something to play "
             "out of the box. Add your own on a FAT32 SD card, e.g. in %s. "
             "Audio: WAV (16-bit PCM). Video: MJPEG (.mjpeg, shown at its "
-            "encoded size) or raw RGB565 (.rgb565, scaled to fit) named "
-            "like clip_160x120_12fps.rgb565, with an optional companion "
-            ".wav of the same name for sound. See the README for ffmpeg "
-            "conversion commands." % cliptv_common.CLIPS_DIR,
+            "encoded size) named like clip_12fps.mjpeg, or raw RGB565 "
+            "(.rgb565, scaled to fit) named like clip_160x120_12fps.rgb565, "
+            "with an optional companion .wav of the same name for sound. "
+            "See the README for ffmpeg conversion commands."
+            % cliptv_common.CLIPS_DIR,
         )
 
         # GPL section 5(d): an interactive program shows its legal notices.
@@ -952,7 +968,11 @@ class CliptvSettings(SettingsActivity):
         prefs = cliptv_common.get_prefs()
         self._prefs_for_callbacks = prefs
         is_esp32 = sys.platform == "esp32"
-        pin_note = "GPIO number on the 40-pin header. Takes effect on next playback."
+        if cliptv_common.onboard_output():
+            pin_note = ("Only for an external PCM5102A DAC: this board's own "
+                        "speaker needs no pins. Takes effect on next playback.")
+        else:
+            pin_note = "GPIO number on the 40-pin header. Takes effect on next playback."
 
         intent = Intent()
         intent.putExtra("prefs", prefs)

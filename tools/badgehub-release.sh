@@ -50,6 +50,14 @@ if [[ "$meta_version" != "$version" ]]; then
   exit 1
 fi
 
+# So must the manifest inside the package: that is the version the device
+# shows and compares against the store's.
+mpk_version=$(unzip -p "$mpk" "$slug/MANIFEST.JSON" | python3 -c "import json,sys; print(json.load(sys.stdin)['version'])")
+if [[ "$mpk_version" != "$version" ]]; then
+  echo "version mismatch: MANIFEST.JSON in $(basename "$mpk") says $mpk_version, publishing $version" >&2
+  exit 1
+fi
+
 token="${BADGEHUB_TOKEN:-}"
 if [[ -z "$token" ]]; then
   token=$(security find-generic-password -a "$USER" -s "badgehub-$slug" -w 2>/dev/null || true)

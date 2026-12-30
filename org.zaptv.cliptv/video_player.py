@@ -26,24 +26,41 @@ BYTES_PER_PIXEL = 2  # RGB565
 
 MJPEG_EXTENSIONS = (".mjpeg", ".mjpg")
 try:
-    import jpegdec  # native decoder (MicroPythonOS c_mpos); falls back to LVGL's if absent
+    import jpegdec  # native decoder (MicroPythonOS 0.20+ on ESP32); else LVGL's own
 except ImportError:
     jpegdec = None
 _JPEG_SOI = b"\xff\xd8"
 _JPEG_EOI = b"\xff\xd9"
 _MJPEG_READ_CHUNK = 32 * 1024
-# LVGL keeps decoded images in a cache keyed by the descriptor's address and
-# the binding exposes no way to drop entries, so a recycled descriptor address
-# would be served the previously decoded frame. Recent descriptors are kept
-# alive until the cache (this many bytes on MicroPythonOS builds) has had to
-# evict their entries, and only then released for reuse.
+# The most that is read while looking for one frame. A real frame is a few
+# tens of KB; a file that is not MJPEG (or is damaged) would otherwise be
+# read to its end inside a single UI tick, or grow the buffer without limit.
+_MJPEG_MAX_SCAN = 256 * 1024
+# Give up on a clip after this many frames in a row fail to decode.
+_MJPEG_MAX_DECODE_ERRORS = 5
+# LVGL's own decoder (used when there is no jpegdec module) keeps decoded
+# images in a cache keyed by the descriptor's address, so a recycled
+# descriptor would be served the previously decoded frame. With
+# lv.image.cache_drop (MicroPythonOS builds since December 2026) a slot's
+# decode is dropped before the slot is reused and a few slots are enough.
+# Without it, descriptors are kept alive until the cache (this many bytes on
+# MicroPythonOS builds) has had to evict their entries.
 _LVGL_IMAGE_CACHE_BYTES = 3686400
+_MJPEG_RING_WITH_DROP = 4
+
+
+def _lvgl_cache_drop():
+    """LVGL's "forget this image's decode" call, or None on older firmware."""
+    drop = getattr(getattr(lv, "image", None), "cache_drop", None)
+    return drop or getattr(lv, "image_cache_drop", None)
 
 
 def parse_video_filename(path):
-    """Parse "<name>_<W>x<H>[_<fps>fps].rgb565" into (width, height, fps).
+    """Parse "<name>[_<W>x<H>][_<fps>fps].<ext>" into (width, height, fps).
 
-    Returns (None, None, fps) when no dimensions are found in the name.
+    Returns (None, None, fps) when the name carries no usable dimensions
+    (raw RGB565 needs them; MJPEG reads its size from the stream), and
+    DEFAULT_FPS when it carries no frame rate.
     """
     name = path.rsplit("/", 1)[-1]
     base = name.rsplit(".", 1)[0]
@@ -59,46 +76,119 @@ def parse_video_filename(path):
         elif "x" in lower:
             try:
                 w_str, h_str = lower.split("x", 1)
-                width, height = int(w_str), int(h_str)
+                w, h = int(w_str), int(h_str)
             except ValueError:
-                pass
+                continue
+            if w > 0 and h > 0:
+                width, height = w, h
     return width, height, fps
 
 
+def jpeg_size(data, start=0, end=None):
+    """(width, height) from the frame header of the JPEG at data[start:end],
+    or None when there is none."""
+    if end is None:
+        end = len(data)
+    i = start + 2  # past the start-of-image marker
+    while i + 4 <= end:
+        if data[i] != 0xFF:
+            return None
+        marker = data[i + 1]
+        if marker == 0xFF:  # fill byte before a marker
+            i += 1
+            continue
+        if marker == 0x01 or 0xD0 <= marker <= 0xD8:  # markers without a length
+            i += 2
+            continue
+        if marker == 0xD9 or marker == 0xDA:  # image data began: no frame header
+            return None
+        length = (data[i + 2] << 8) | data[i + 3]
+        if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
+            if i + 9 > end:
+                return None
+            height = (data[i + 5] << 8) | data[i + 6]
+            width = (data[i + 7] << 8) | data[i + 8]
+            return (width, height) if width and height else None
+        if length < 2:
+            return None
+        i += 2 + length
+    return None
+
+
+def _rgb565_dsc(width, height, data=None):
+    dsc = lv.image_dsc_t({
+        "header": {
+            "magic": lv.IMAGE_HEADER_MAGIC,
+            "w": width,
+            "h": height,
+            "stride": width * BYTES_PER_PIXEL,
+            "cf": lv.COLOR_FORMAT.RGB565,
+        },
+        "data_size": width * height * BYTES_PER_PIXEL,
+        "data": None,
+    })
+    if data is not None:
+        dsc.data = data
+    return dsc
+
+
 class VideoPlayerActivity(Activity):
-    """Plays a raw RGB565 (.rgb565) or MJPEG (.mjpeg) video clip.
+    """Plays an MJPEG (.mjpeg) or raw RGB565 (.rgb565) video clip.
 
-    The file is a plain sequence of little-endian RGB565 frames; width,
-    height and frame rate are encoded in the filename, for example
-    "dance_160x120_12fps.rgb565". A companion WAV with the same basename
-    is played alongside the video when present.
+    The frame rate comes from the filename ("dance_160x120_12fps.mjpeg");
+    raw RGB565 also needs the dimensions there, MJPEG reads them from its
+    first frame. A companion WAV with the same basename is played alongside
+    the video when present.
 
-    Raw RGB565 is used instead of a compressed format because it needs no
-    image decoder: frames are read straight into a buffer that the LVGL
-    image widget displays directly (the same pattern the camera preview
-    uses), which works on stock MicroPythonOS firmware.
+    MJPEG is a plain stream of JPEG frames. With the firmware's jpegdec
+    module each frame is decoded from the read buffer straight into an
+    RGB565 buffer that LVGL blits; without it LVGL's own decoder is used.
+    Raw RGB565 is a plain sequence of little-endian frames read straight
+    into the buffer the image widget displays (the camera preview's
+    pattern), which needs no decoder at all.
+
+    lv.image_dsc_t only holds a C pointer to its pixel data, so whatever
+    the image widget currently shows must stay referenced from Python.
     """
 
+    # MicroPythonOS dims and then turns off the screen of an idle device; a
+    # playing video is not idle. (Read by the OS; harmless on older ones.)
+    keep_screen_on = True
+
+    # How the most recently opened player closed: True when its clip played
+    # to the end, False when the user left it (back button or a tap) or it
+    # failed. ClipTV reads this when it resumes, to decide whether a chain
+    # of clips goes on.
+    ended_naturally = False
+
     def onCreate(self):
+        VideoPlayerActivity.ended_naturally = False
         extras = self.getIntent().extras or {}
         self._reader_file = None
         self._timer = None
         self._mjpeg = False
-        self._mj_buf = None
-        self._mj_len = 0
-        self._mj_pos = 0
-        self._mj_ring = []        # [dsc, bytearray] slots, reused round-robin
+        self._mj_buf = None       # read buffer
+        self._mj_mv = None        # memoryview of it (replaced when it grows)
+        self._mj_len = 0          # bytes of the buffer in use
+        self._mj_pos = 0          # next unread byte
+        self._mj_fs = 0           # the frame found by _mj_next_frame:
+        self._mj_fe = 0           # buffer[_mj_fs:_mj_fe]
+        self._mj_sized = False    # frame size known for the open clip
+        self._mj_declared = None  # (w, h) from the filename, if any
+        self._mj_ring = []        # LVGL path: [dsc, bytearray] slots, reused round-robin
         self._mj_ring_i = 0
         self._mj_ring_len = 8
+        self._mj_ring_size = None  # (w, h) its descriptors were made for
         self._mj_drop = None
         self._mj_native = False   # decode with jpegdec into RGB565 buffers
-        self._mj_last_jpeg = None
         self._mj_rgb = None       # two (dsc, bytearray) RGB565 targets
+        self._mj_rgb_size = None  # their (w, h)
         self._mj_rgb_i = 0
+        self._mj_decode_errors = 0
         self._mj_frames_shown = 0
         self._mj_start_ms = 0
         self._mj_period_ms = 1000 // DEFAULT_FPS
-        self._mj_work_ema = 0   # smoothed tick cost, ms x16
+        self._mj_work_ema = 0     # smoothed tick cost, ms x16
         self._mj_file_off = 0     # file offset of buffer byte 0
         self._mj_avg_frame = 0    # running average encoded frame size
         self._mj_frames_read = 0
@@ -109,6 +199,11 @@ class VideoPlayerActivity(Activity):
         self._buffers = None
         self._buffer_index = 0
         self._image_dsc = None
+        # Buffers of the previous clip that the image widget may still be
+        # showing; released once the new clip's first frame is on screen.
+        self._keepalive = None
+        self._any_shown = False   # a frame of the open clip has been shown
+        self._status_text = ""
         self._clip = extras.get("clip")
         self._loop = bool(extras.get("loop"))
         # With shuffle + loop, a new random video is picked when this one ends.
@@ -147,11 +242,22 @@ class VideoPlayerActivity(Activity):
         self._timer = lv.timer_create(self._show_next_frame, 1000 // self._fps, None)
         self._timer.set_repeat_count(-1)
 
+    def _set_status(self, text):
+        # Only on a change: setting a label's text redraws its whole strip,
+        # which would be flushed to the display with every video frame.
+        if text != self._status_text:
+            self._status_text = text
+            self._status_label.set_text(text)
+
     def _open_clip(self, clip):
-        """(Re)open a video file, allocating buffers and starting its audio."""
+        """(Re)open a video file, allocating buffers and starting its audio.
+
+        On failure the clip that was playing (if any) is left untouched.
+        """
         width, height, fps = parse_video_filename(clip)
-        if not width or not height:
-            self._status_label.set_text(
+        mjpeg = clip.lower().endswith(MJPEG_EXTENSIONS)
+        if not mjpeg and not (width and height):
+            self._set_status(
                 "Video filename must include dimensions,\n"
                 "e.g. clip_160x120_12fps.rgb565"
             )
@@ -160,41 +266,58 @@ class VideoPlayerActivity(Activity):
             reader_file = open(clip, "rb")
         except OSError as e:
             logger.error("Could not open video %s: %s", clip, e)
-            self._status_label.set_text("Could not open\n%s" % clip)
+            self._set_status("Could not open\n%s" % clip)
             return False
-
-        if clip.lower().endswith(MJPEG_EXTENSIONS):
+        if mjpeg:
             return self._open_mjpeg(clip, reader_file, width, height, fps)
+        return self._open_raw(clip, reader_file, width, height, fps)
 
-        frame_size = width * height * BYTES_PER_PIXEL
-        if not self._buffers or len(self._buffers[0]) != frame_size:
-            try:
-                # Double-buffered so the frame being displayed is never the
-                # one being overwritten by the file read.
-                self._buffers = (bytearray(frame_size), bytearray(frame_size))
-            except MemoryError:
-                reader_file.close()
-                self._cleanup()
-                self._status_label.set_text("Video resolution too large")
-                return False
-
+    def _adopt(self, clip, reader_file, fps):
+        """Switch over to a newly opened file."""
+        # The image widget keeps showing the previous clip's last frame until
+        # the new clip's first one is set: keep that frame's memory alive.
+        self._keepalive = (self._buffers, self._image_dsc, self._mj_rgb, self._mj_ring)
         self._close_reader()
         self._stop_companion_audio()
         self._clip = clip
         self._reader_file = reader_file
-        self._width, self._height, self._fps = width, height, fps
+        self._fps = fps
+        self._any_shown = False
+        self._image.remove_flag(lv.obj.FLAG.HIDDEN)
 
-        self._image_dsc = lv.image_dsc_t({
-            "header": {
-                "magic": lv.IMAGE_HEADER_MAGIC,
-                "w": width,
-                "h": height,
-                "stride": width * BYTES_PER_PIXEL,
-                "cf": lv.COLOR_FORMAT.RGB565,
-            },
-            "data_size": frame_size,
-            "data": None,
-        })
+    def _started(self):
+        self._start_companion_audio()
+        if self._timer:
+            try:
+                self._timer.set_period(1000 // self._fps)
+            except AttributeError:
+                pass
+        return True
+
+    def _open_raw(self, clip, reader_file, width, height, fps):
+        frame_size = width * height * BYTES_PER_PIXEL
+        buffers = self._buffers
+        if not buffers or len(buffers[0]) != frame_size:
+            try:
+                # Double-buffered so the frame being displayed is never the
+                # one being overwritten by the file read.
+                buffers = (bytearray(frame_size), bytearray(frame_size))
+            except MemoryError:
+                reader_file.close()
+                self._set_status("Video resolution too large")
+                return False
+
+        self._adopt(clip, reader_file, fps)
+        self._mjpeg = False
+        self._buffers = buffers
+        self._buffer_index = 0
+        self._width, self._height = width, height
+        # The MJPEG buffers of a previous clip are not needed any more
+        # (what the widget still shows is held by _keepalive).
+        self._mj_buf = self._mj_mv = None
+        self._mj_rgb = self._mj_rgb_size = None
+        self._drop_ring()
+        self._image_dsc = _rgb565_dsc(width, height)
 
         # Scale the video up/down to fit the display, preserving aspect ratio.
         scale_w = round(DisplayMetrics.width() * 256 / width)
@@ -202,70 +325,31 @@ class VideoPlayerActivity(Activity):
         self._image.set_size(width, height)
         self._image.set_scale(min(scale_w, scale_h))
         self._image.center()
-
-        self._start_companion_audio()
-        if self._timer:
-            try:
-                self._timer.set_period(1000 // self._fps)
-            except AttributeError:
-                pass
-        return True
+        return self._started()
 
     # ------------------------------------------------------------------
-    #  MJPEG: a plain stream of JPEG frames (ffmpeg -f mjpeg), decoded by the
-    #  firmware's JPEG decoder straight from RAM. Frames are shown at their
-    #  native size, centred: scaling a decoded JPEG is not supported by the
-    #  LVGL build, so encode clips at the size they should appear.
+    #  MJPEG: a plain stream of JPEG frames (ffmpeg -f mjpeg). Frames are
+    #  shown at their native size, centred: scaling a decoded JPEG is not
+    #  supported by the LVGL build, so encode clips at the size they should
+    #  appear.
     # ------------------------------------------------------------------
 
     def _open_mjpeg(self, clip, reader_file, width, height, fps):
-        self._close_reader()
-        self._stop_companion_audio()
+        self._adopt(clip, reader_file, fps)
         self._mjpeg = True
-        self._clip = clip
-        self._reader_file = reader_file
-        self._width, self._height, self._fps = width, height, fps
+        # A previous raw clip's buffers are not needed any more.
+        self._buffers = None
+        self._image_dsc = None
+        # The real frame size is read from the first frame (_mj_setup_size);
+        # the filename's is only a fallback.
+        self._mj_declared = (width, height) if width and height else None
+        self._mj_sized = False
         if self._mj_buf is None:
             self._mj_buf = bytearray(2 * _MJPEG_READ_CHUNK)
+            self._mj_mv = memoryview(self._mj_buf)
         self._mj_len = 0
         self._mj_pos = 0
-        # Firmware that exposes lv.image_cache_drop lets each frame's decode be
-        # dropped from LVGL's cache once shown, so a few slots suffice and the
-        # heap stays small. Otherwise the ring must be longer than the cache can
-        # hold decoded frames of this size, so a slot is only reused once its
-        # cached decode has been evicted.
-        self._mj_drop = getattr(lv, "image_cache_drop", None)
-        if self._mj_drop:
-            self._mj_ring_len = 4
-        else:
-            self._mj_ring_len = _LVGL_IMAGE_CACHE_BYTES // (width * height * BYTES_PER_PIXEL) + 4
-        self._mj_ring = []
-        self._mj_ring_i = 0
-        # Native path: the jpegdec module decodes straight into RGB565, which
-        # LVGL blits like a raw frame (no decoder, no image cache involved).
-        self._mj_native = jpegdec is not None
-        if self._mj_native:
-            frame_size = width * height * BYTES_PER_PIXEL
-            try:
-                self._mj_rgb = []
-                for _ in range(2):
-                    buf = bytearray(frame_size)
-                    dsc = lv.image_dsc_t({
-                        "header": {
-                            "magic": lv.IMAGE_HEADER_MAGIC,
-                            "w": width,
-                            "h": height,
-                            "stride": width * BYTES_PER_PIXEL,
-                            "cf": lv.COLOR_FORMAT.RGB565,
-                        },
-                        "data_size": frame_size,
-                        "data": None,
-                    })
-                    dsc.data = buf
-                    self._mj_rgb.append((dsc, buf))
-            except MemoryError:
-                self._mj_native = False
-                self._mj_rgb = None
+        self._mj_decode_errors = 0
         self._mj_frames_shown = 0
         self._mj_start_ms = time.ticks_ms()
         self._mj_period_ms = 1000 // fps
@@ -273,81 +357,116 @@ class VideoPlayerActivity(Activity):
         self._mj_file_off = 0
         self._mj_avg_frame = 0
         self._mj_frames_read = 0
+        return self._started()
 
+    def _mj_setup_size(self, width, height):
+        """Size the image widget and the decode targets for this clip's frames."""
+        self._mj_sized = True
         self._image.set_size(width, height)
         self._image.set_scale(256)
         self._image.center()
+        self._width, self._height = width, height
+        frame_size = width * height * BYTES_PER_PIXEL
 
-        self._start_companion_audio()
-        if self._timer:
+        # Native path: the jpegdec module decodes straight into RGB565, which
+        # LVGL blits like a raw frame (no decoder, no image cache involved).
+        self._mj_native = jpegdec is not None
+        if self._mj_native and self._mj_rgb_size != (width, height):
             try:
-                self._timer.set_period(1000 // self._fps)
-            except AttributeError:
-                pass
-        return True
+                self._mj_rgb = None
+                targets = []
+                for _ in range(2):
+                    buf = bytearray(frame_size)
+                    targets.append((_rgb565_dsc(width, height, buf), buf))
+                self._mj_rgb = targets
+                self._mj_rgb_size = (width, height)
+                self._mj_rgb_i = 0
+            except MemoryError:
+                self._mj_native = False
+                self._mj_rgb = self._mj_rgb_size = None
+        if self._mj_native:
+            self._drop_ring()
+            return
+
+        # LVGL path: frames are copied into a ring of descriptors.
+        self._mj_drop = _lvgl_cache_drop()
+        if self._mj_drop:
+            ring_len = _MJPEG_RING_WITH_DROP
+        else:
+            ring_len = _LVGL_IMAGE_CACHE_BYTES // frame_size + 4
+        if ring_len != self._mj_ring_len or self._mj_ring_size != (width, height):
+            self._drop_ring()
+        self._mj_ring_len = ring_len
+        self._mj_ring_size = (width, height)
 
     def _mj_fill(self, want=None):
-        """Read more of the file into the buffer; False at end of file.
+        """Read more of the file into the buffer; returns the bytes read
+        (0 at end of file).
 
         Reads are the expensive part of MJPEG playback (storage delivers
         about 1 MB/s, whatever the chunk size), so `want` lets a caller
         read only what it expects to need, e.g. after a seek.
         """
         buf = self._mj_buf
+        mv = self._mj_mv
         want = want or _MJPEG_READ_CHUNK
         if self._mj_pos:
             # Drop consumed bytes so the buffer only holds the pending frame.
             # Copied via memoryviews: a plain slice would allocate a temporary
             # the size of the tail, and every large allocation risks a full
-            # garbage collection while the decoded-frame cache fills the heap.
+            # garbage collection.
             n = self._mj_len - self._mj_pos
-            mv = memoryview(buf)
             buf[0:n] = mv[self._mj_pos:self._mj_len]
-            self._mj_len -= self._mj_pos
+            self._mj_len = n
             self._mj_file_off += self._mj_pos
             self._mj_pos = 0
         if len(buf) - self._mj_len < want:
             grown = bytearray(max(len(buf) * 2, self._mj_len + want))
-            grown[0:self._mj_len] = buf[0:self._mj_len]
+            grown[0:self._mj_len] = mv[0:self._mj_len]
             self._mj_buf = buf = grown
-        n = self._reader_file.readinto(memoryview(buf)[self._mj_len:self._mj_len + want])
+            self._mj_mv = mv = memoryview(grown)
+        n = self._reader_file.readinto(mv[self._mj_len:self._mj_len + want])
         self._mj_prof["fills"] += 1
         if not n:
-            return False
+            return 0
         self._mj_len += n
-        return True
+        return n
 
-    def _mj_next_frame(self, skip=False, want=None):
-        """Return the next JPEG frame as bytes (or None at end of file).
+    def _mj_next_frame(self, want=None):
+        """Find the next JPEG frame; False at end of file.
 
-        With skip=True the frame is located but not copied out.
+        On success the frame is buffer[_mj_fs:_mj_fe] and the read position
+        is just past it. Raises ValueError when no complete frame turns up
+        within _MJPEG_MAX_SCAN bytes (not an MJPEG file, or a damaged one).
         """
+        scanned = 0
         while True:
             buf = self._mj_buf
             start = buf.find(_JPEG_SOI, self._mj_pos, self._mj_len)
             if start < 0:
                 # Keep the last byte: it may be the first half of a marker.
                 self._mj_pos = max(self._mj_pos, self._mj_len - 1)
-                if not self._mj_fill(want):
-                    return None
-                continue
-            end = buf.find(_JPEG_EOI, start + 2, self._mj_len)
-            if end < 0:
+            else:
+                end = buf.find(_JPEG_EOI, start + 2, self._mj_len)
+                if end >= 0:
+                    end += 2
+                    self._mj_pos = end
+                    self._mj_fs = start
+                    self._mj_fe = end
+                    self._mj_frames_read += 1
+                    size = end - start
+                    self._mj_avg_frame += (size - self._mj_avg_frame) // min(self._mj_frames_read, 16)
+                    return True
                 self._mj_pos = start
-                if not self._mj_fill(want):
-                    return None
-                continue
-            end += 2
-            self._mj_pos = end
-            self._mj_frames_read += 1
-            size = end - start
-            self._mj_avg_frame += (size - self._mj_avg_frame) // min(self._mj_frames_read, 16)
-            if skip:
-                return True
-            return self._mj_slot_for(buf, start, end)
+            if scanned > _MJPEG_MAX_SCAN:
+                raise ValueError("no JPEG frame within %d bytes" % scanned)
+            n = self._mj_fill(want)
+            if not n:
+                return False
+            scanned += n
 
-    def _mj_slot_for(self, buf, start, end):
-        """Copy a located frame into the next ring slot; return its descriptor."""
+    def _mj_slot_for(self, start, end):
+        """LVGL path: copy the frame into the next ring slot; return its descriptor."""
         size = end - start
         if len(self._mj_ring) < self._mj_ring_len:
             data = bytearray(max(size, self._mj_avg_frame + self._mj_avg_frame // 4))
@@ -371,17 +490,33 @@ class VideoPlayerActivity(Activity):
                 # Shown several frames ago: forget its decode before reuse.
                 try:
                     self._mj_drop(slot[0])
-                except Exception:
+                except Exception as e:
+                    # Without the drop, a short ring would show stale frames.
+                    logger.warning("image cache drop failed: %s", e)
                     self._mj_drop = None
+                    self._mj_ring_len = max(
+                        self._mj_ring_len,
+                        _LVGL_IMAGE_CACHE_BYTES // (self._width * self._height * BYTES_PER_PIXEL) + 4)
             if len(slot[1]) < size:
                 slot[1] = bytearray(size + size // 4)
         data = slot[1]
-        data[0:size] = memoryview(buf)[start:end]
+        data[0:size] = self._mj_mv[start:end]
         dsc = slot[0]
         dsc.data = data
         dsc.data_size = size
-        self._mj_last_jpeg = memoryview(data)[0:size]
         return dsc
+
+    def _drop_ring(self):
+        """Forget the LVGL-path ring (and its decodes in LVGL's cache)."""
+        drop = self._mj_drop
+        if drop:
+            for slot in self._mj_ring:
+                try:
+                    drop(slot[0])
+                except Exception:
+                    pass
+        self._mj_ring = []
+        self._mj_ring_i = 0
 
     def _mj_rewind(self):
         self._reader_file.seek(0)
@@ -392,32 +527,47 @@ class VideoPlayerActivity(Activity):
         self._mj_start_ms = time.ticks_ms()
 
     def _mj_skip_ahead(self, count):
-        """Skip about `count` frames without reading them.
+        """Skip about `count` frames without decoding them.
 
         A raw MJPEG stream has no index, so the target is estimated from the
         average encoded frame size and the stream is resynchronised on the
         next start-of-image marker from there. Landing a frame early or
-        late is fine for pacing; reading the skipped frames would cost as
-        much as playing them. Returns False if the seek ran past the end.
+        late is fine for pacing. Bytes that are already in the buffer are
+        skipped in place; only a target beyond them costs a seek (reading
+        the skipped frames would cost as much as playing them). Returns
+        False if the skip ran past the end.
         """
         if count <= 0 or not self._mj_avg_frame:
             return True
-        target = self._mj_file_off + self._mj_pos + count * self._mj_avg_frame
-        try:
-            self._reader_file.seek(target)
-        except OSError:
-            return False
-        self._mj_file_off = target
-        self._mj_len = 0
-        self._mj_pos = 0
+        ahead = count * self._mj_avg_frame
+        if self._mj_pos + ahead < self._mj_len:
+            self._mj_pos += ahead
+        else:
+            target = self._mj_file_off + self._mj_pos + ahead
+            try:
+                self._reader_file.seek(target)
+            except OSError:
+                return False
+            self._mj_file_off = target
+            self._mj_len = 0
+            self._mj_pos = 0
         # Resync: consume the (partial) frame we landed in, reading only
         # about one frame's worth to find its end.
-        if not self._mj_next_frame(skip=True, want=self._mj_avg_frame + self._mj_avg_frame // 2):
+        if not self._mj_next_frame(self._mj_avg_frame + self._mj_avg_frame // 2):
             return False
         self._mj_frames_shown += count
         return True
 
     def _show_next_mjpeg_frame(self):
+        try:
+            self._mj_tick()
+        except Exception as e:
+            # A card pulled mid-clip, a file that is not MJPEG, no memory:
+            # stop here rather than raise again on every timer tick.
+            logger.error("MJPEG playback failed for %s: %s", self._clip, e)
+            self._fail("Could not play\n%s" % self._clip.rsplit("/", 1)[-1])
+
+    def _mj_tick(self):
         # Wall-clock pacing: when decoding falls behind the declared rate,
         # skip frames instead of slowing the clip down, so it keeps real
         # time and stays in sync with its soundtrack.
@@ -427,56 +577,69 @@ class VideoPlayerActivity(Activity):
         target = elapsed * self._fps // 1000
         behind = target - self._mj_frames_shown
         t = time.ticks_us()
-        # Skipping costs about one frame's worth of reading (seek + resync),
+        # Skipping costs up to one frame's worth of reading (seek + resync),
         # so tolerate up to half a second of drift, then skip it all at once.
         if behind >= max(3, self._fps // 2):
             prof["skipped"] += behind - 1
             self._mj_skip_ahead(behind - 1)
         prof["skip_us"] += time.ticks_diff(time.ticks_us(), t)
         t = time.ticks_us()
-        frame = self._mj_next_frame()
+        found = self._mj_next_frame()
         prof["read_us"] += time.ticks_diff(time.ticks_us(), t)
-        if frame is None:
+        if not found:
+            self._check_ended()
             if not self._next_after_end():
-                self.finish()
+                self._finish_ended()
                 return
-            frame = self._mj_next_frame()
-            if frame is None:
-                self.finish()
-                return
+            if not self._mjpeg:
+                return  # shuffled to a raw clip: the next tick plays it
+            if not self._mj_next_frame():
+                raise ValueError("no frames")
         self._mj_frames_shown += 1
-        dsc = frame
+        start, end = self._mj_fs, self._mj_fe
+        if not self._mj_sized:
+            size = jpeg_size(self._mj_buf, start, end) or self._mj_declared
+            if not size:
+                raise ValueError("no JPEG frame header")
+            self._mj_setup_size(size[0], size[1])
+        t = time.ticks_us()
         if self._mj_native:
-            t = time.ticks_us()
-            dsc = self._mj_decode_native(frame)
-            prof["copy_us"] += time.ticks_diff(time.ticks_us(), t)
+            dsc = self._mj_decode_native(start, end)
             if dsc is None:
                 return
-        self._status_label.set_text("")
+        else:
+            dsc = self._mj_slot_for(start, end)
+        prof["copy_us"] += time.ticks_diff(time.ticks_us(), t)
+        self._set_status("")
         t = time.ticks_us()
         self._image.set_src(dsc)
+        self._keepalive = None
+        self._any_shown = True
         prof["setsrc_us"] += time.ticks_diff(time.ticks_us(), t)
         prof["ticks"] += 1
         self._mj_adapt_period(time.ticks_diff(time.ticks_ms(), tick_start))
 
-    def _mj_decode_native(self, src_dsc):
-        """Decode the frame just placed in a ring slot into the next RGB565 target."""
+    def _mj_decode_native(self, start, end):
+        """Decode buffer[start:end] into the RGB565 target that is not on
+        screen; returns its descriptor, or None when the frame is bad."""
         target_dsc, target_buf = self._mj_rgb[self._mj_rgb_i]
-        self._mj_rgb_i = 1 - self._mj_rgb_i
         try:
-            jpegdec.decode(self._mj_last_jpeg, target_buf)
+            jpegdec.decode(self._mj_mv[start:end], target_buf)
         except Exception as e:
-            logger.error("jpegdec failed: %s", e)
+            self._mj_decode_errors += 1
+            if self._mj_decode_errors >= _MJPEG_MAX_DECODE_ERRORS:
+                raise
+            logger.warning("jpegdec failed on a frame: %s", e)
             return None
+        self._mj_decode_errors = 0
+        self._mj_rgb_i = 1 - self._mj_rgb_i
         return target_dsc
 
     def _mj_adapt_period(self, work_ms):
-        # Frame work happens inside the UI loop. Keep the timer period at
-        # least ~1.3x the smoothed per-tick cost so touch handling and the
-        # rest of the system keep getting time (skipping keeps the clip in
-        # real time regardless), but follow a moving average rather than
-        # single spikes, or one garbage-collection pause would throttle the
-        # whole clip.
+        # Frame work happens inside the UI loop, so the timer period follows
+        # the smoothed per-tick cost (skipping keeps the clip in real time
+        # regardless). A moving average rather than single spikes, or one
+        # garbage-collection pause would throttle the whole clip.
         nominal = 1000 // self._fps
         ema = self._mj_work_ema
         ema += (work_ms * 16 - ema) // 4 if ema else work_ms * 16
@@ -493,7 +656,7 @@ class VideoPlayerActivity(Activity):
             except AttributeError:
                 pass
 
-    def _start_companion_audio(self):
+    def _start_companion_audio(self, attempt=0):
         dot = self._clip.rfind(".")
         wav_path = (self._clip[:dot] if dot > 0 else self._clip) + ".wav"
         if not cliptv_common.path_exists(wav_path):
@@ -505,14 +668,25 @@ class VideoPlayerActivity(Activity):
             if self._loop and not self._shuffle:
                 self._audio_player.set_repeat(cliptv_common.ENDLESS_REPEAT_COUNT)
         except Exception as e:
+            if attempt < cliptv_common.PLAY_RETRIES:
+                # Usually the previous clip's audio thread is not gone yet.
+                reader_file = self._reader_file
+
+                def retry():
+                    # Same clip, still playing?
+                    if self._reader_file and self._reader_file is reader_file:
+                        self._start_companion_audio(attempt + 1)
+                cliptv_common.retry_play_later(retry)
+                return
             logger.warning("Could not play companion audio %s: %s", wav_path, e)
 
     def _next_after_end(self):
         """Handle end of file: shuffle to a new clip, rewind, or finish."""
         if self._loop and self._shuffle:
-            # Re-roll a random video; try a few in case one has a bad name.
+            # Re-roll a random video (from the scan made when the button was
+            # pressed); try a few in case one cannot be opened.
             for _ in range(5):
-                next_clip = cliptv_common.pick_random_clip("video")
+                next_clip = cliptv_common.pick_random_clip("video", rescan=False)
                 if next_clip and self._open_clip(next_clip):
                     return True
             return False
@@ -538,23 +712,47 @@ class VideoPlayerActivity(Activity):
         try:
             bytes_read = self._reader_file.readinto(buffer)
             if bytes_read != len(buffer):
+                self._check_ended()
                 if not self._next_after_end():
-                    self.finish()
+                    self._finish_ended()
                     return
+                if self._mjpeg:
+                    return  # shuffled to an MJPEG clip: the next tick plays it
                 buffer = self._buffers[self._buffer_index]
                 self._buffer_index = 1 - self._buffer_index
                 bytes_read = self._reader_file.readinto(buffer)
                 if bytes_read != len(buffer):
                     # Still short after rewinding/shuffling: corrupt or empty.
-                    self.finish()
-                    return
-        except OSError as e:
-            logger.error("Video read failed: %s", e)
-            self.finish()
+                    raise OSError("no complete frame")
+        except (OSError, ValueError) as e:
+            logger.error("Video read failed for %s: %s", self._clip, e)
+            self._fail("Could not play\n%s" % self._clip.rsplit("/", 1)[-1])
             return
-        self._status_label.set_text("")
+        self._set_status("")
         self._image_dsc.data = buffer
         self._image.set_src(self._image_dsc)
+        self._keepalive = None
+        self._any_shown = True
+
+    def _check_ended(self):
+        """At end of file: a clip that never showed a frame has not played,
+        it is not a video. Reporting that as a normal end would make a
+        looping playlist of such files reopen the player forever. A random
+        loop just rolls another clip."""
+        if not self._any_shown and not (self._loop and self._shuffle):
+            raise ValueError("no frames")
+
+    def _finish_ended(self):
+        """Close because the clip played to its end (not because the user left)."""
+        VideoPlayerActivity.ended_naturally = True
+        self.finish()
+
+    def _fail(self, message):
+        """Stop playback and leave a message up until the user goes back."""
+        self._halt()
+        # A hidden image is not drawn, so nothing reads its (stale) frame.
+        self._image.add_flag(lv.obj.FLAG.HIDDEN)
+        self._set_status(message)
 
     def _stop_companion_audio(self):
         if self._audio_player:
@@ -572,24 +770,25 @@ class VideoPlayerActivity(Activity):
                 pass
             self._reader_file = None
 
-    def _cleanup(self):
+    def _halt(self):
+        """Stop the frame timer, the soundtrack and the file."""
         if self._timer:
             self._timer.delete()
             self._timer = None
         self._stop_companion_audio()
         self._close_reader()
-        self._buffers = None
-        self._mj_buf = None
-        if self._mj_drop:
-            for slot in self._mj_ring:
-                try:
-                    self._mj_drop(slot[0])
-                except Exception:
-                    pass
-        self._mj_ring = []
 
     def onStop(self, screen):
-        self._cleanup()
+        # The screen (and the frame the image shows) can stay visible under
+        # whatever slides in over it, so the frame buffers are kept here and
+        # only released in onDestroy.
+        self._halt()
 
     def onDestroy(self, screen):
-        self._cleanup()
+        self._halt()
+        self._drop_ring()
+        self._buffers = None
+        self._image_dsc = None
+        self._mj_buf = self._mj_mv = None
+        self._mj_rgb = self._mj_rgb_size = None
+        self._keepalive = None

@@ -16,7 +16,7 @@ site; and a footer with the credit, the legal notice and the third-party
 line. It must fit a 320x240 screen without scrolling, even with the longest
 board name, without any text running under the back button in the
 bottom-right corner, and in the OS light or dark theme. What About used to
-explain (buttons, playlists, wiring, clips) is now on Help, unchanged.
+explain (buttons, playlists, wiring, clips) is now on Help.
 
 This is a graphical test for the MicroPythonOS desktop build. From a
 MicroPythonOS checkout, with the app linked in:
@@ -68,11 +68,13 @@ SETTLE = 40
 
 
 def _help_text():
-    """What the About page said before 0.12.3's family layout, word for
-    word: (text, is_header) in order. Help must keep it unchanged."""
+    """The Help page, (text, is_header) in order: what the About page
+    said before 0.12.3's family layout. Since 0.12.4 the audio paragraph
+    depends on the board and the clips paragraph names MJPEG files by
+    frame rate only."""
     c = cliptv_common
     return [
-        ("%s %s" % (c.APP_NAME, c.APP_VERSION), True),
+        ("%s %s" % (c.APP_NAME, _manifest_version()), True),
         ("A soundboard for audio and video clips. Assign clips from the "
          "SD card to buttons, then tap a button to play its clip. "
          "Long-press any button to edit it.", False),
@@ -85,27 +87,43 @@ def _help_text():
          "the button again (or Stop) to end it."
          % (c.clips_base_dir() or c.CLIPS_DIR), False),
         ("Audio output", True),
-        ("Audio plays through a PCM5102A I2S DAC. Default wiring on the "
-         "Waveshare ESP32-S3-Touch-LCD-2 header:", False),
-        ("BCK -> GPIO%d" % c.DEFAULT_PIN_BCK, False),
-        ("LRCK (LCK) -> GPIO%d" % c.DEFAULT_PIN_LRCK, False),
-        ("DIN -> GPIO%d" % c.DEFAULT_PIN_DIN, False),
-        ("VIN -> 3V3, GND -> GND, SCK -> GND", False),
-        ("Pins can be changed in Settings.", False),
+    ] + [(line, False) for line in _audio_lines()] + [
         ("Clips", True),
         ("ClipTV ships with a few sample sounds (a 1990s telephone "
          "ring, a dog, a pig and a cat) so there is something to play "
          "out of the box. Add your own on a FAT32 SD card, e.g. in %s. "
          "Audio: WAV (16-bit PCM). Video: MJPEG (.mjpeg, shown at its "
-         "encoded size) or raw RGB565 (.rgb565, scaled to fit) named "
-         "like clip_160x120_12fps.rgb565, with an optional companion "
-         ".wav of the same name for sound. See the README for ffmpeg "
-         "conversion commands." % c.CLIPS_DIR, False),
+         "encoded size) named like clip_12fps.mjpeg, or raw RGB565 "
+         "(.rgb565, scaled to fit) named like clip_160x120_12fps.rgb565, "
+         "with an optional companion .wav of the same name for sound. "
+         "See the README for ffmpeg conversion commands."
+         % c.CLIPS_DIR, False),
         ("Licence", True),
         ("ClipTV is free software under the GNU General Public License, "
          "version 3 or (at your option) any later version, with no "
          "warranty. The bundled sample clips carry their own licences, "
          "listed in clips/README.md.", False),
+    ]
+
+
+def _audio_lines():
+    """The "Audio output" paragraphs: a board with its own speaker needs no
+    wiring; any other gets the PCM5102A DAC wiring (the 0.12.3 text)."""
+    c = cliptv_common
+    if c.onboard_output():
+        return [
+            "Audio plays through this board's own speaker; no wiring is "
+            "needed. The DAC pin settings are only for boards that use an "
+            "external PCM5102A I2S DAC.",
+        ]
+    return [
+        "Audio plays through a PCM5102A I2S DAC. Default wiring on the "
+        "Waveshare ESP32-S3-Touch-LCD-2 header:",
+        "BCK -> GPIO%d" % c.DEFAULT_PIN_BCK,
+        "LRCK (LCK) -> GPIO%d" % c.DEFAULT_PIN_LRCK,
+        "DIN -> GPIO%d" % c.DEFAULT_PIN_DIN,
+        "VIN -> 3V3, GND -> GND, SCK -> GND",
+        "Pins can be changed in Settings.",
     ]
 
 

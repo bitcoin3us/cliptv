@@ -13,6 +13,7 @@ import random
 import sys
 import time
 
+import lvgl as lv
 from mpos import AudioManager, SDCardManager, SharedPreferences
 
 
@@ -20,7 +21,7 @@ logger = logging.getLogger(__name__)
 
 APP_ID = "org.zaptv.cliptv"
 APP_NAME = "ClipTV"
-APP_VERSION = "0.12.3"
+# The version lives in MANIFEST.JSON only (cliptv_settings.app_version reads it).
 
 OUTPUT_NAME = "PCM5102A"
 
@@ -174,10 +175,29 @@ def add_screen(prefs):
     return count
 
 
+def parse_button_key(key):
+    """"s<screen>_b<button>" -> (screen, button), or None for any other key."""
+    try:
+        screen_part, button_part = key.split("_", 1)
+        if screen_part[0] != "s" or button_part[0] != "b":
+            return None
+        return int(screen_part[1:]), int(button_part[1:])
+    except (ValueError, IndexError, AttributeError):
+        return None
+
+
 def screen_has_assignments(prefs, screen_index):
-    prefix = "s%d_b" % screen_index
+    """True when a button the grid currently SHOWS on this screen is assigned.
+
+    Lowering "buttons per screen" keeps the configs of the buttons that no
+    longer fit; they come back when the count is raised again. They are
+    invisible meanwhile, so they do not count here: a screen that looks
+    empty can be removed (which drops them, see remove_screen).
+    """
+    visible = get_buttons_per_screen(prefs)
     for key in prefs.get_dict_keys("buttons"):
-        if key.startswith(prefix):
+        parsed = parse_button_key(key)
+        if parsed and parsed[0] == screen_index and parsed[1] < visible:
             return True
     return False
 
@@ -185,9 +205,11 @@ def screen_has_assignments(prefs, screen_index):
 def remove_screen(prefs, screen_index):
     """Remove a screen that has no assigned buttons.
 
-    Later screens shift down (their button keys are re-indexed). Returns
-    True when the screen was removed; False when it was the only screen
-    or still has buttons assigned.
+    Later screens shift down (their button keys are re-indexed), and any
+    hidden configs of the removed screen (buttons beyond the current
+    "buttons per screen") go with it. Returns True when the screen was
+    removed; False when it was the only screen or still has visible
+    buttons assigned.
     """
     count = get_screen_count(prefs)
     if count <= 1 or screen_index >= count:
@@ -197,14 +219,15 @@ def remove_screen(prefs, screen_index):
     buttons = prefs.get_dict("buttons")
     new_buttons = {}
     for key, config in buttons.items():
-        try:
-            screen_part, button_part = key.split("_", 1)
-            screen = int(screen_part[1:])
-        except (ValueError, IndexError):
+        parsed = parse_button_key(key)
+        if not parsed:
             new_buttons[key] = config
             continue
+        screen, button = parsed
+        if screen == screen_index:
+            continue  # hidden leftovers of the screen being removed
         if screen > screen_index:
-            new_buttons["s%d_%s" % (screen - 1, button_part)] = config
+            new_buttons[button_key(screen - 1, button)] = config
         else:
             new_buttons[key] = config
     editor = prefs.edit()
@@ -239,12 +262,20 @@ def save_button_config(prefs, screen_index, button_index, config):
     editor.commit()
 
 
+def is_hidden(path):
+    """Dot files are never clips. macOS leaves an AppleDouble companion
+    ("._dance.wav", a few hundred bytes of metadata) next to every file it
+    copies to a FAT card, and folders such as .Trashes; they carry a clip's
+    extension but are not playable."""
+    return path.rsplit("/", 1)[-1].startswith(".")
+
+
 def is_audio_clip(path):
-    return path.lower().endswith(AUDIO_EXTENSIONS)
+    return path.lower().endswith(AUDIO_EXTENSIONS) and not is_hidden(path)
 
 
 def is_video_clip(path):
-    return path.lower().endswith(VIDEO_EXTENSIONS)
+    return path.lower().endswith(VIDEO_EXTENSIONS) and not is_hidden(path)
 
 
 def matches_kind(path, kind):
@@ -271,24 +302,46 @@ def bundled_clips_dir():
     return None
 
 
+_DIR_TYPE = 0x4000
+
+
+def _dir_entries(path):
+    """(name, is_dir) for every visible entry of a directory, sorted by name.
+
+    is_dir is None when the platform cannot tell without another call.
+    os.ilistdir reports the type with the listing, which saves a failed
+    listdir (a card access) for every file that is not a clip.
+    """
+    ilistdir = getattr(os, "ilistdir", None)
+    if ilistdir:
+        entries = [(e[0], (e[1] & _DIR_TYPE) != 0) for e in ilistdir(path)]
+    else:
+        entries = [(name, None) for name in os.listdir(path)]
+    entries = [e for e in entries if not e[0].startswith(".")]
+    entries.sort()
+    return entries
+
+
 def _scan_clips_dir(base, kind, clips, seen):
     """Append clips of `kind` from `base` and its immediate subdirs."""
     try:
-        entries = os.listdir(base)
+        entries = _dir_entries(base)
     except OSError:
         return
-    for entry in entries:
+    for entry, is_dir in entries:
         full = base + "/" + entry
         if matches_kind(entry, kind):
             if full not in seen:
-                seen.add(full); clips.append(full)
-        else:
+                seen.add(full)
+                clips.append(full)
+        elif is_dir is not False:
             try:
-                for sub_entry in os.listdir(full):
+                for sub_entry, _ in _dir_entries(full):
                     if matches_kind(sub_entry, kind):
                         sub = full + "/" + sub_entry
                         if sub not in seen:
-                            seen.add(sub); clips.append(sub)
+                            seen.add(sub)
+                            clips.append(sub)
             except OSError:
                 pass  # not a directory
 
@@ -301,19 +354,34 @@ def clips_base_dir():
     return None
 
 
-def list_clips(kind="any"):
+# kind -> the clips found by the last scan for that kind. A random loop rolls
+# a new clip every time one finishes; listing the card again for each roll
+# puts a pause between clips, so those re-rolls reuse the scan made when the
+# button was pressed.
+_clip_cache = {}
+
+
+def list_clips(kind="any", rescan=True):
     """List clips of the given kind: the app's bundled sample clips plus the
-    user clips dir (SD card / data) and their immediate subdirs."""
+    user clips dir (SD card / data) and their immediate subdirs.
+
+    rescan=False returns the previous scan for this kind when there is one.
+    """
+    if not rescan:
+        cached = _clip_cache.get(kind)
+        if cached is not None:
+            return cached
     clips = []
     seen = set()
     for base in (bundled_clips_dir(), clips_base_dir()):
         if base:
             _scan_clips_dir(base, kind, clips, seen)
+    _clip_cache[kind] = clips
     return clips
 
 
-def pick_random_clip(kind="any"):
-    clips = list_clips(kind)
+def pick_random_clip(kind="any", rescan=True):
+    clips = list_clips(kind, rescan)
     if not clips:
         return None
     return clips[random.randint(0, len(clips) - 1)]
@@ -332,11 +400,12 @@ def button_is_assigned(config):
     return bool(config.get("clip") or config.get("action") or config.get("playlist"))
 
 
-def resolve_button_clip(config):
+def resolve_button_clip(config, rescan=True):
     """Return the concrete clip path a button press should play, or None.
 
     Fixed-clip buttons return their clip, playlist buttons their first
-    entry, and action buttons a fresh random pick of the action's kind.
+    entry, and action buttons a fresh random pick of the action's kind
+    (rescan=False: picked from the previous scan, for re-rolls in a loop).
     """
     clip = config.get("clip")
     if clip:
@@ -346,7 +415,7 @@ def resolve_button_clip(config):
         return playlist[0]
     kind = ACTION_KINDS.get(config.get("action"))
     if kind:
-        return pick_random_clip(kind)
+        return pick_random_clip(kind, rescan)
     return None
 
 
@@ -516,6 +585,18 @@ def _ensure_es8311_output():
         return None
 
 
+def onboard_output():
+    """The board's own I2S speaker output (any I2S output that is not the
+    external DAC ClipTV registers), or None when the board has none."""
+    try:
+        for existing in AudioManager.get_outputs():
+            if existing.kind == "i2s" and existing.name != OUTPUT_NAME:
+                return existing
+    except Exception as e:
+        logger.warning("Could not list audio outputs: %s", e)
+    return None
+
+
 def ensure_audio_output(prefs):
     """Return the audio output for clip playback.
 
@@ -547,6 +628,20 @@ def ensure_audio_output(prefs):
 
 def apply_volume(prefs):
     AudioManager.set_volume(prefs.get_int("volume", DEFAULT_VOLUME))
+
+
+# A clip's playback thread still holds its stack while it reports its end (or
+# winds down after a stop). When internal memory is tight, the next clip's
+# thread cannot be created until that is released, a few ms later: starting
+# a clip is therefore retried for about a second before it counts as failed.
+PLAY_RETRY_MS = 80
+PLAY_RETRIES = 12
+
+
+def retry_play_later(callback):
+    """Run callback() on the UI loop, once, in PLAY_RETRY_MS."""
+    timer = lv.timer_create(lambda _timer: callback(), PLAY_RETRY_MS, None)
+    timer.set_repeat_count(1)  # LVGL deletes it after that run
 
 
 def play_audio_clip(path, output, on_complete=None):
